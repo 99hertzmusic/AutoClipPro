@@ -8,6 +8,27 @@ AutoClip Pro is an audio plugin (VST3 and AU on macOS, VST3 on Windows) built wi
 
 Copyright (c) 2026 99 Hertz Limited
 
+## 1.1: gentler by default
+
+AutoClip 1.0 pushed too hard: every instance raised the loudest peak up to the ceiling (6-9 dB louder on a channel),
+started at AMOUNT 1.5 dB on everything (audibly distorting a kick, an 808 or an already-loud master), and raised its
+boost over the first 16 seconds. 1.1:
+
+- **MAXIMISE** (new switch, off by default): off, the output peaks where the input did and is louder only by what the
+  clipping adds. On, it pushes the peaks up to the ceiling like 1.0.
+- **Auto LEARN**: a new instance listens to the first 6 seconds of sound and puts the clean AMOUNT for that material on
+  the dial (AMOUNT starts at 0). LEARN aims cleaner (predicted error 45 dB under the signal, at most 2 dB). Turning
+  AMOUNT by hand before or during that listen keeps your setting.
+- **SOFT** knee tightens at the clean amounts (nothing under the threshold is bent), and is 1.0's curve again past 2.5 dB.
+- **LOW PROTECT** (SOFT/HARD) only acts on the peaks, backs off when the lows fill the ceiling, and never takes more
+  off than plain clipping would.
+- The dial shows where clean ends (notch); past it the arc and value turn orange. The CLIP meter reads AUDIBLE from
+  -35 dB and HOT from -25 dB (was -30 / -20).
+
+**Old sessions**: a session saved by 1.0 has no engine number. It loads as engine 1 with MAXIMISE on and its saved
+AMOUNT, and renders bit-identical to 1.0. Pressing LEARN in it moves it to the gentle engine (MAXIMISE stays as it was).
+New instances and every LEARN use the gentle engine.
+
 ## Licence
 
 AutoClip Pro is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License version 3 (AGPLv3). See [LICENSE](LICENSE).

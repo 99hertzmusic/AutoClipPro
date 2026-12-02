@@ -46,11 +46,35 @@ inline float shape (int type, float u)
     }
 }
 
+// ── Gentle engine (1.1) ──────────────────────────────────────────────────────
+// SOFT in 1.1: the same smooth (analytic) family, u / (1 + |u|^p)^(1/p), with the knee tightening as AMOUNT
+// goes down. At the clean amounts LEARN picks (0-2 dB) the knee is tight (p 40 -> 16): audio under the
+// threshold is left alone (p 16: -0.04 dB at -1 dB, nothing at -2 dB), so an 808 or a limited master that
+// sits right at the threshold isn't saturated all the time (the 1.0 knee, p 10, bent the top 3 dB of every
+// cycle: -34 dB residual on an 808 at AMOUNT 0). Past the clean range (AMOUNT 2.5 dB and up) it is the 1.0
+// curve again, which keeps aliasing low when it's driven hard.
+inline float softP (float amountDb) { return juce::jlimit (10.0f, 40.0f, 40.0f - 12.0f * amountDb); }
+inline float softGentle (float u, float p)
+{
+    const float a = std::abs (u);
+    if (a < 0.5f) return u;                                   // (0.5^16 = 1.5e-5: exactly linear in float)
+    return u / std::pow (1.0f + std::pow (a, p), 1.0f / p);
+}
+inline float shapeGentle (int type, float u, float p) { return type == soft ? softGentle (u, p) : shape (type, u); }
+inline float smoothstep01 (float t) { t = juce::jlimit (0.0f, 1.0f, t); return t * t * (3.0f - 2.0f * t); }
+
 // LOW PROTECT: how much protection, from the held low-band peak as a fraction of the ceiling.
 // Plain clipping while the lows are under -20 dB of the ceiling, full protection over -12 dB.
 inline float protectBlend (float lowFrac)
 {
     return juce::jlimit (0.0f, 1.0f, (lowFrac - 0.1f) / 0.15f);
+}
+// 1.1 (SOFT / HARD): and back off again when the lows reach the ceiling by themselves (an 808). There is no
+// room left for the high band then: protecting meant clipping its harmonics at 25 % of the ceiling all the
+// time, even with nothing over (808 at AMOUNT 0: -27 dB residual with AUTO vs -34 dB without).
+inline float protectBlendGentle (float lowFrac)
+{
+    return protectBlend (lowFrac) * (1.0f - smoothstep01 ((lowFrac - 0.8f) * 5.0f));
 }
 
 // ── Filters ──────────────────────────────────────────────────────────────────

@@ -4,6 +4,8 @@
 //   AutoClipProTest examples <outdir> <stems dir>         sound examples from real stems (loudness-matched)
 //   AutoClipProTest renderfile <in.wav> <out.wav> [k=v]   one file through the plug-in (measurements, see renderFile)
 //  - LOW PROTECT AUTO (crossover above the bass it hears), quiet-intro gain staging
+//  - 1.1: the default (auto LEARN) and LEARN stay under the clean ceiling on kick / drums / sub / bass / vocal /
+//    quiet mix / loud master; the output keeps its level (MAXIMISE off) and never creeps up; 1.0 sessions migrate
 //  - latency + alignment of every QUALITY setting
 //  - output never above the ceiling (every type / quality / mix / protect / true peak)
 //  - aliasing on a high sine, per type and QUALITY
@@ -533,7 +535,7 @@ static void protectAutoTests()
 // ── Quiet intro: gain staging can't blow up the first seconds ────────────────
 static void introTests()
 {
-    std::printf ("\n== Quiet intro: 6 s of drums at -30 dBFS, then the drop at -6 dBFS (Lite, AMOUNT 3) ==\n");
+    std::printf ("\n== Quiet intro, MAXIMISE on (peaks up to the ceiling, 1.0's level): 6 s of drums at -30 dBFS, then the drop at -6 dBFS (Lite, AMOUNT 3) ==\n");
     auto drums = drumLoop (6.0);
     const float pk = samplePeak (drums);
     Buf sig (2, (int) (12 * SR));
@@ -544,7 +546,7 @@ static void introTests()
         sig.copyFrom (c, drums.getNumSamples(), drums, c, 0, drums.getNumSamples());
         sig.applyGain (c, drums.getNumSamples(), drums.getNumSamples(), juce::Decibels::decibelsToGain (-6.0f) / pk);
     }
-    auto p = makeProc (false);
+    auto p = makeProc (false, [] (APP& a) { setParam (a, "amount", 3); setParam (a, "maximise", 1); });
     std::vector<float> st;
     Buf out (2, sig.getNumSamples()), blk (2, BS); juce::MidiBuffer m;
     for (int pos = 0; pos + BS <= sig.getNumSamples(); pos += BS)
@@ -568,7 +570,7 @@ static void introTests()
     check (std::abs (at (11.0) - 5.7f) < 0.3f, "the drop still lands at the ceiling (" + juce::String (at (11.0), 1) + " dB staging)");
 
     // Normal material (already loud) is staged within a second, smoothly
-    auto q = makeProc (false);
+    auto q = makeProc (false, [] (APP& a) { setParam (a, "maximise", 1); });
     Buf loud (drums); loud.applyGain (juce::Decibels::decibelsToGain (-6.0f) / pk);
     run (*q, loud, (int) (1.0 * SR));
     const float want = ac::gate::liteCeilingDb - q->getInputPeakDb();
@@ -682,9 +684,10 @@ static void stateTests (const Buf& mix)
     check (maxDiff (o1, o2) < 1e-7f, "two restored instances sound identical (window opened/closed on one)");
     // the restored instance starts at full gain staging straight away (no fade-in / re-learn ramp)
     auto fresh = makeProc (true, [&] (APP& x) { x.setStateInformation (mb.getData(), (int) mb.getSize()); });
-    setParam (*fresh, "match", 0);
+    setParam (*fresh, "match", 0); setParam (*fresh, "maximise", 1);
     const auto first = run (*fresh, mix, (int) (0.3 * SR));
-    check (samplePeak (first) > juce::Decibels::decibelsToGain (-1.5f) * 0.9f, "restored session is at full level from the first block");
+    check (samplePeak (first) > juce::Decibels::decibelsToGain (-1.5f) * 0.9f, "restored session is at full level from the first block (MAXIMISE on)");
+    check (std::abs (fresh->getStagingDb() - (-1.5f - peakA)) < 0.05f, "restored session: full gain staging from the first block (" + juce::String (fresh->getStagingDb(), 2) + " dB)");
 
     b->requestLearn();
     run (*b, mix, BS * 4);
@@ -769,7 +772,8 @@ static void cpuTests()
 static void snapshots (const juce::File& outDir, const Buf& mix)
 {
     std::printf ("\n== UI snapshots ==\n");
-    auto snap = [&] (const char* name, int licKind, const char* panel, std::function<void (APP&)> setup, bool feed = true)
+    auto snap = [&] (const char* name, int licKind, const char* panel, std::function<void (APP&)> setup, bool feed = true,
+                     double feedSecs = 3.0, std::function<void (APP&)> afterFeed = nullptr)
     {
         auto p = std::make_unique<APP>(); setPro (*p, licKind);
         if (setup) setup (*p);
@@ -777,7 +781,14 @@ static void snapshots (const juce::File& outDir, const Buf& mix)
         std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
         auto* t = dynamic_cast<AutoClipProAudioProcessorEditor*> (ed.get());
         if (feed)
-            for (int i = 0; i < 100; ++i) { run (*p, mix, (int) (0.03 * SR), i * (int) (0.03 * SR)); if (t) t->timerCallback(); }
+        {
+            const int steps = (int) (feedSecs / 0.03);
+            for (int i = 0; i < steps; ++i)
+            {
+                if (afterFeed && i == steps - 100) afterFeed (*p);   // the last 3 s show the change
+                run (*p, mix, (int) (0.03 * SR), i * (int) (0.03 * SR)); p->applyLearnedAmount(); if (t) t->timerCallback();
+            }
+        }
         else if (t) for (int i = 0; i < 5; ++i) t->timerCallback();
         if (panel != nullptr)
             for (auto* c : ed->getChildren())
@@ -800,6 +811,11 @@ static void snapshots (const juce::File& outDir, const Buf& mix)
           { setParam (p, "amount", 7); setParam (p, "type", 3); setParam (p, "ceiling", -1); setParam (p, "protect", 3); setParam (p, "quality", 3); setParam (p, "mix", 85); setParam (p, "truepeak", 1); });
     snap ("ui-8-pro-panel.png", hz::LicenceInfo::pro, "", nullptr);
     snap ("ui-9-waiting.png", hz::LicenceInfo::none, nullptr, nullptr, false);
+    // 1.1: a new instance listening by itself, then the clean AMOUNT it found (notch on the dial), then pushed past it
+    snap ("ui-10-new-listening.png", hz::LicenceInfo::pro, nullptr, nullptr, true, 3.0);
+    snap ("ui-11-new-learned.png", hz::LicenceInfo::pro, nullptr, nullptr, true, 10.0);
+    snap ("ui-12-past-clean.png", hz::LicenceInfo::pro, nullptr, nullptr, true, 13.0, [] (APP& p) { setParam (p, "amount", 6); });
+    snap ("ui-13-maximise-lite.png", hz::LicenceInfo::none, nullptr, nullptr, true, 10.0, [] (APP& p) { setParam (p, "maximise", 1); });
     // Licence states (Launch prep renders)
     auto saved = [] (APP& p) { setParam (p, "amount", 6); setParam (p, "type", 2); setParam (p, "ceiling", -3); setParam (p, "quality", 3); };
     snap ("licence-1-free.png", hz::LicenceInfo::none, nullptr, [] (APP& p) { setParam (p, "amount", 6); });
@@ -882,7 +898,7 @@ static int examples (const juce::File& od, const juce::File& stems)
 // ── LEARN ────────────────────────────────────────────────────────────────────
 // Plays `sig` through `p` block by block (the message thread's part of LEARN done after every block, like the
 // plug-in's async update). Returns the output; optionally the highest CLIP reading from sample `clipFrom`.
-static Buf play (APP& p, const Buf& sig, int len, float* maxClip = nullptr, int clipFrom = 0, std::vector<float>* staging = nullptr)
+static Buf play (APP& p, const Buf& sig, int len, float* maxClip = nullptr, int clipFrom = 0, std::vector<float>* staging = nullptr, std::vector<float>* dist = nullptr)
 {
     Buf out (2, len), blk (2, BS); juce::MidiBuffer m;
     const int n = sig.getNumSamples();
@@ -896,6 +912,7 @@ static Buf play (APP& p, const Buf& sig, int len, float* maxClip = nullptr, int 
         for (int c = 0; c < 2; ++c) out.copyFrom (c, pos, blk, c, 0, k);
         if (maxClip && pos >= clipFrom) *maxClip = juce::jmax (*maxClip, p.clipDb.load());
         if (staging) staging->push_back (p.getStagingDb());
+        if (dist && pos >= clipFrom) dist->push_back (p.clipDistDb.load());
     }
     return out;
 }
@@ -1039,9 +1056,9 @@ static void learnStemTests()
             const double res = residualDb (y, ry, n, 2 * n);
             Buf seg (2, n), dry (2, n);
             for (int c = 0; c < 2; ++c) { seg.copyFrom (c, 0, y, c, n, n); dry.copyFrom (c, 0, sig, c, 0, n); }
-            const double gain = lufs (seg) - (lufs (dry) + (-0.3 - juce::Decibels::gainToDecibels (samplePeak (dry))));
+            const double gain = (lufs (seg) - juce::Decibels::gainToDecibels (samplePeak (seg))) - (lufs (dry) - juce::Decibels::gainToDecibels (samplePeak (dry)));
             const float amt = p->getLearnedAmountDb();
-            std::printf ("  %-24s %5.0f dBFS: AMOUNT %.1f dB, CLIP max %.2f dB, %+.2f dB louder than peak-normalised, residual %6.1f dB, meter %6.1f dB\n",
+            std::printf ("  %-24s %5.0f dBFS: AMOUNT %.1f dB, CLIP max %.2f dB, %+.2f LU louder at the same peak, residual %6.1f dB, meter %6.1f dB\n",
                          name.toRawUTF8(), peakDb, amt, maxClip, gain, res, p->clipDistDb.load());
             worstRes = juce::jmax (worstRes, (float) res); worstOver = juce::jmax (worstOver, maxClip - amt); worstAmt = juce::jmax (worstAmt, amt);
             check (amt <= APP::learnMaxDb && maxClip <= amt + 0.2f && res <= -33.0,
@@ -1052,9 +1069,222 @@ static void learnStemTests()
     SR = keep;
 }
 
+// ── 1.1: clean by default ────────────────────────────────────────────────────
+// Sam, 2 Dec 2026: "it's always pushing too hard". 1.0 measured on his material: AMOUNT 1.5 dB on everything
+// (an 808: -22 dB residual, HOT all the time; a kick or a -8 LUFS master: -27 dB, AUDIBLE 100 %), and the output
+// 6-9 dB louder than it came in on every channel (the gain staging pushed every peak up to the ceiling).
+// The clean ceiling, for the default (a new instance LEARNs by itself) and for LEARN, per kind of source:
+//   AMOUNT <= the source's cap (single sources 1.5 dB, a sub 1 dB, mixes 2 dB), CLIP <= AMOUNT + 0.2 dB,
+//   residual vs a null <= -38 dB (StandardCLIP / Pro-L 2 at the same loudness: -38 to -50 dB on Sam's material),
+//   the CLIP meter AUDIBLE/HOT for <= 5 % of the time, and the output no more than AMOUNT + 0.3 dB louder than
+//   the input (no extra level push).
+static Buf kickLoop (double secs, double bpm = 124.0)
+{
+    const int n = (int) (secs * SR); Buf b (2, n); b.clear();
+    const double beat = 60.0 / bpm;
+    for (int i = 0; i < n; ++i) { const double t = i / SR; const float v = 0.5f * kickAt (std::fmod (t, beat)); b.setSample (0, i, v); b.setSample (1, i, v); }
+    return b;
+}
+static Buf subLine (double secs, double bpm = 140.0)   // saturated 808 notes, long decays (crest ~4 dB)
+{
+    const int n = (int) (secs * SR); Buf b (2, n);
+    const double notes[] = { 41.2, 41.2, 55.0, 49.0 }, len = 2 * 60.0 / bpm;
+    double ph = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / SR, nt = std::fmod (t, len);
+        ph += notes[(int) (t / len) % 4] / SR;
+        const double env = std::min (1.0, nt / 0.004) * std::exp (-nt / 1.2);
+        const float v = (float) (0.5 * std::tanh (2.5 * std::sin (twoPi * ph)) * env);
+        b.setSample (0, i, v); b.setSample (1, i, v);
+    }
+    return b;
+}
+static Buf vocalLike (double secs)   // a sung line: vibrato, formants, syllables, breaths
+{
+    const int n = (int) (secs * SR); Buf b (2, n);
+    juce::Random rnd (7); double ph = 0;
+    const double notes[] = { 220.0, 246.9, 261.6, 293.7, 261.6, 246.9 };
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / SR, syl = 0.32, st = std::fmod (t, syl);
+        const double f0 = notes[(int) (t / syl) % 6] * (1.0 + 0.012 * std::sin (twoPi * 5.5 * t));
+        ph += f0 / SR;
+        double v = 0;
+        for (int k = 1; k <= 14; ++k)
+        {
+            const double fk = k * f0;
+            const double form = std::exp (-std::pow ((fk - 700.0) / 250.0, 2)) + 0.6 * std::exp (-std::pow ((fk - 1200.0) / 300.0, 2))
+                              + 0.3 * std::exp (-std::pow ((fk - 2700.0) / 500.0, 2)) + 0.05;
+            v += form * std::sin (twoPi * k * ph) / std::sqrt ((double) k);
+        }
+        const double env = std::min (1.0, st / 0.025) * (0.55 + 0.45 * std::exp (-st / 0.08)) * (st > syl - 0.04 ? (syl - st) / 0.04 : 1.0)
+                         * (0.7 + 0.3 * std::sin (twoPi * t / 3.1));
+        const float y = (float) (0.25 * v * env + 0.01 * (rnd.nextFloat() * 2 - 1) * env);
+        b.setSample (0, i, y); b.setSample (1, i, y);
+    }
+    return b;
+}
+static Buf scaled (Buf b, float peakDb) { b.applyGain (juce::Decibels::decibelsToGain (peakDb) / samplePeak (b)); return b; }
+static Buf loudMaster (double secs)   // a mix limited hard: crest ~9 dB, peaks at -0.1 dBFS (about -8 LUFS)
+{
+    auto b = mixBus (secs);
+    b.applyGain (juce::Decibels::decibelsToGain (9.0f) / samplePeak (b));
+    for (int c = 0; c < 2; ++c) for (int i = 0; i < b.getNumSamples(); ++i) b.setSample (c, i, std::tanh (b.getSample (c, i)));
+    return scaled (b, -0.1f);
+}
+
+struct CleanResult { float amount, maxClip; double res, louder, audible; };
+static CleanResult cleanRun (const Buf& sig, bool pressLearn)
+{
+    const int n = sig.getNumSamples();
+    auto p = makeProc (true);                                                          // Pro defaults (LOW PROTECT AUTO)
+    auto r = makeProc (true, [] (APP& a) { setParam (a, "type", 1); setParam (a, "amount", 0); setParam (a, "ceiling", 0); setParam (a, "protect", 0); });
+    if (pressLearn) p->requestLearn();
+    float maxClip = 0; std::vector<float> dist;
+    const auto y = play (*p, sig, 2 * n, &maxClip, n, nullptr, &dist);                // second time round the loop
+    const auto ry = run (*r, sig, 2 * n);                                              // the same chain, nothing clipped
+    Buf seg (2, n); for (int c = 0; c < 2; ++c) seg.copyFrom (c, 0, y, c, n, n);
+    int aud = 0; for (float d : dist) aud += d > APP::distCleanDb ? 1 : 0;
+    return { p->apvts.getRawParameterValue ("amount")->load(), maxClip, residualDb (y, ry, n, 2 * n),
+             lufs (seg) - lufs (sig), dist.empty() ? 0.0 : (double) aud / (double) dist.size() };
+}
+
+static void cleanCeilingTests()
+{
+    std::printf ("\n== 1.1 clean ceiling: default (auto LEARN) and LEARN, Pro defaults, per source (pass = AMOUNT <= cap, CLIP <= AMOUNT + 0.2,\n"
+                 "   residual <= -38 dB, meter AUDIBLE <= 5 %% of the time, output <= AMOUNT + 0.3 dB louder than the input) ==\n");
+    struct Src { juce::String name; Buf sig; float cap; double rate = 0; };
+    std::vector<Src> srcs = {
+        { "kick (-6 dBFS)",            scaled (kickLoop (8.0), -6.0f), 1.5f },
+        { "drum bus (-6 dBFS)",        scaled (drumLoop (8.0), -6.0f), 2.0f },
+        { "808 / sub (-6 dBFS)",       scaled (subLine (8.0), -6.0f), 1.0f },
+        { "bass (-8 dBFS)",            scaled (bassLine (8.0, { 41.2, 55.0, 73.4, 55.0 }, 0.5), -8.0f), 1.5f },
+        { "vocal (-8 dBFS)",           scaled (vocalLike (8.0), -8.0f), 1.5f },
+        { "quiet rough mix (-12 dBFS)", scaled (mixBus (8.0), -12.0f), 2.0f },
+        { "loud master (-0.1 dBFS)",   loudMaster (8.0), 1.0f },
+    };
+    // Sam's real material too, if it's there (AUTOCLIP_CLEAN_SRC = a folder of WAVs at their real levels).
+    if (const char* env = std::getenv ("AUTOCLIP_CLEAN_SRC"))
+    {
+        auto files = juce::File (juce::String (env)).findChildFiles (juce::File::findFiles, false, "*.wav");
+        files.sort();
+        for (auto& f : files)
+        {
+            double rate = SR;
+            auto b = loadMono (f, rate);
+            if (b.getNumSamples() == 0) continue;
+            const auto nm = f.getFileNameWithoutExtension();
+            const bool single = nm.containsIgnoreCase ("kick") || nm.containsIgnoreCase ("bass") || nm.containsIgnoreCase ("vocal");
+            srcs.push_back ({ "real: " + nm, b, nm.containsIgnoreCase ("808") || nm.containsIgnoreCase ("sub") ? 1.0f : single ? 1.5f : 2.0f, rate });
+        }
+    }
+    const double keepSR = SR;
+    for (auto& s : srcs)
+        for (bool learn : { false, true })
+        {
+            SR = s.rate > 0 ? s.rate : keepSR;
+            const auto r = cleanRun (s.sig, learn);
+            SR = keepSR;
+            std::printf ("  %-30s %-7s AMOUNT %.1f dB, CLIP max %.2f dB, residual %6.1f dB, %+5.2f dB vs input, AUDIBLE %4.1f %%\n",
+                         s.name.toRawUTF8(), learn ? "LEARN" : "default", r.amount, r.maxClip, r.res, r.louder, r.audible * 100.0);
+            check (r.amount <= s.cap + 1e-3f && r.maxClip <= r.amount + 0.2f && r.res <= -38.0 && r.audible <= 0.05 && r.louder <= r.amount + 0.3,
+                   (learn ? "LEARN" : "default") + juce::String (" on ") + s.name + " stays under the clean ceiling ("
+                   + juce::String (r.res, 1) + " dB, " + juce::String (r.amount, 1) + " dB AMOUNT)");
+        }
+}
+
+// MAXIMISE off (the 1.1 default): the output peaks where the input did and gets louder only by what the clipping
+// adds; nothing creeps up while the track plays. MAXIMISE on: 1.0's level (peaks up to the ceiling).
+static void levelTests()
+{
+    std::printf ("\n== 1.1 output level: MAXIMISE off keeps the input's level, nothing creeps up over time ==\n");
+    const auto drums = scaled (drumLoop (8.0), -12.0f);
+    const int n = drums.getNumSamples();
+    for (bool mx : { false, true })
+    {
+        auto p = makeProc (false, [&] (APP& a) { setParam (a, "amount", 1.5f); setParam (a, "maximise", mx ? 1.0f : 0.0f); });
+        const auto y = run (*p, drums, 2 * n);
+        Buf seg (2, n); for (int c = 0; c < 2; ++c) seg.copyFrom (c, 0, y, c, n, n);
+        const float pk = juce::Decibels::gainToDecibels (samplePeak (seg));
+        const double louder = lufs (seg) - lufs (drums);
+        std::printf ("  MAXIMISE %-3s drums at -12 dBFS, AMOUNT 1.5: out peak %.2f dBFS, %+.2f dB vs input\n", mx ? "on" : "off", pk, louder);
+        if (mx) check (std::abs (pk - ac::gate::liteCeilingDb) < 0.3f && louder > 10.0, "MAXIMISE on: peaks up to the ceiling (1.0's level)");
+        else    check (std::abs (pk - (-12.0f)) < 0.3f && louder <= 1.5 + 0.3, "MAXIMISE off: out peak = in peak, louder only by the clipping (" + juce::String (louder, 2) + " dB)");
+    }
+    // No creep: 1.0 raised the boost cap over the first 16 s, so a quiet vocal got 16 dB louder while it played.
+    {
+        const auto voc = scaled (vocalLike (24.0), -24.0f);
+        auto p = makeProc (true);
+        std::vector<float> st;
+        const auto y = play (*p, voc, voc.getNumSamples(), nullptr, 0, &st);
+        auto winDb = [&] (const Buf& b, double a) { Buf w (2, (int) (2.0 * SR)); for (int c = 0; c < 2; ++c) w.copyFrom (c, 0, b, c, (int) (a * SR), w.getNumSamples()); return lufs (w); };
+        double worst = -100, first = 0, last = 0;   // first: after the auto LEARN has put its AMOUNT on the dial (6 s of sound)
+        for (double a = 1.0; a + 2.0 <= 24.0; a += 1.0)
+        {
+            const double d = winDb (y, a) - winDb (voc, a - (double) p->getLatencySamples() / SR);
+            if (a == 8.0) first = d;
+            last = d; worst = juce::jmax (worst, d);
+        }
+        float rise = 0; for (size_t i = (size_t) (0.5 * SR / BS); i < st.size(); ++i) rise = juce::jmax (rise, st[i] - st[(size_t) (0.5 * SR / BS)]);
+        const float amt = p->apvts.getRawParameterValue ("amount")->load();
+        std::printf ("  vocal at -24 dBFS, 24 s, new instance: out vs in %+.2f dB at 8 s, %+.2f dB at 22 s (worst %+.2f), AMOUNT %.1f dB; drive rose %.2f dB after 0.5 s\n",
+                     first, last, worst, amt, rise);
+        check (worst <= amt + 0.5 && last <= first + 0.3, "the output never creeps up over time (" + juce::String (last - first, 2) + " dB from 8 s to 22 s, never more than AMOUNT over the input)");
+        check (rise <= 0.5f, "the gain staging into the clipper doesn't creep up while it plays (" + juce::String (rise, 2) + " dB)");
+    }
+}
+
+// Sessions saved by 1.0 load as 1.0 (engine 1, MAXIMISE on, their AMOUNT); new instances and LEARN are 1.1.
+static void migrationTests()
+{
+    std::printf ("\n== 1.1 migration: 1.0 sessions keep their sound, new instances and LEARN are gentle ==\n");
+    const auto mix = mixBus (8.0);
+    {
+        auto fresh = makeProc (true);
+        check (fresh->getEngine() == ac::engineGentle && fresh->apvts.getRawParameterValue ("maximise")->load() < 0.5f && fresh->isAutoLearnPending(),
+               "new instance: gentle engine, MAXIMISE off, auto LEARN waiting for sound");
+        auto y = play (*fresh, mix, (int) (7.0 * SR));
+        const float amt = fresh->apvts.getRawParameterValue ("amount")->load();
+        check (fresh->getLearnCount() == 1 && ! fresh->isAutoLearnPending() && amt > 0.05f && amt <= APP::learnMaxDb,
+               "new instance: LEARNs by itself on the first 6 s and puts a clean AMOUNT on the dial (" + juce::String (amt, 1) + " dB)");
+        auto touched = makeProc (true, [] (APP& a) { setParam (a, "amount", 4.0f); });
+        play (*touched, mix, (int) (7.0 * SR));
+        check (std::abs (touched->apvts.getRawParameterValue ("amount")->load() - 4.0f) < 0.01f, "AMOUNT set by hand before the first sound: the auto LEARN leaves it alone");
+        auto mid = makeProc (true);
+        play (*mid, mix, (int) (3.0 * SR));
+        setParam (*mid, "amount", 5.0f);                    // turned while it listens
+        play (*mid, mix, (int) (5.0 * SR));
+        check (std::abs (mid->apvts.getRawParameterValue ("amount")->load() - 5.0f) < 0.01f, "AMOUNT turned while the auto LEARN listens: it stays where it was put");
+    }
+    // A 1.0 session: what 1.0 saved = the same tree without the "engine" property and without the MAXIMISE parameter.
+    auto a = makeProc (true, [] (APP& x) { setParam (x, "amount", 1.5f); });
+    run (*a, mix, (int) (2 * SR));
+    auto tree = a->apvts.copyState();
+    tree.removeChild (tree.getChildWithProperty ("id", "maximise"), nullptr);
+    juce::ValueTree ref ("Ref"); ref.setProperty ("heard", true, nullptr); ref.setProperty ("peakDb", (double) a->getInputPeakDb(), nullptr); ref.setProperty ("autoHz", 120.0, nullptr);
+    tree.appendChild (ref, nullptr);
+    juce::MemoryBlock old; { auto xml = tree.createXml(); juce::AudioProcessor::copyXmlToBinary (*xml, old); }
+    auto b = makeProc (true, [&] (APP& x) { x.setStateInformation (old.getData(), (int) old.getSize()); });
+    check (b->getEngine() == ac::engineLegacy && b->apvts.getRawParameterValue ("maximise")->load() > 0.5f && ! b->isAutoLearnPending()
+           && std::abs (b->apvts.getRawParameterValue ("amount")->load() - 1.5f) < 0.01f,
+           "1.0 session: engine 1, MAXIMISE on, its AMOUNT kept, no auto LEARN");
+    const auto yb = run (*b, mix, (int) (3 * SR));
+    check (std::abs (juce::Decibels::gainToDecibels (samplePeak (yb, (int) SR)) - ac::gate::liteCeilingDb) < 0.4f, "1.0 session: still peaks at the ceiling");
+    juce::MemoryBlock again; b->getStateInformation (again);
+    auto c = makeProc (true, [&] (APP& x) { x.setStateInformation (again.getData(), (int) again.getSize()); });
+    check (c->getEngine() == ac::engineLegacy, "1.0 session saved again by 1.1 stays engine 1");
+    // same settings, gentle engine: a different (cleaner) sound, so the engine number really is what plays
+    auto g = makeProc (true, [&] (APP& x) { x.setStateInformation (again.getData(), (int) again.getSize()); });
+    g->requestLearn(); play (*g, mix, (int) (7.0 * SR));
+    check (g->getEngine() == ac::engineGentle && g->apvts.getRawParameterValue ("maximise")->load() > 0.5f,
+           "LEARN in a 1.0 session moves it to the gentle engine (MAXIMISE stays as the session had it)");
+}
+
 // ── Render one file (for measurements against other plug-ins) ────────────────
 // AutoClipProTest renderfile <in.wav> <out.wav> [peak=-12] [amount=3] [type=0] [protect=5] [quality=2] [ceiling=-0.3]
-//                 [mix=100] [tp=0] [match=0] [pro=1] [learn=<sec>] [loops=2] [log=<csv>]
+//                 [mix=100] [tp=0] [match=0] [maximise=0] [legacy=0] [pro=1] [learn=<sec>] [loops=2] [log=<csv>]
+// No amount = a new instance (1.1: it LEARNs by itself on the first 6 s). legacy=1 = a session saved by 1.0.
 // The input is scaled to `peak` dBFS (sample peak), played `loops` times back to back (like a looping DAW
 // region); LEARN is pressed at `learn` seconds. The output is latency-compensated, same length.
 static int renderFile (int argc, char** argv)
@@ -1073,6 +1303,14 @@ static int renderFile (int argc, char** argv)
         for (auto [k, id] : { std::pair<const char*, const char*> { "amount", "amount" }, { "type", "type" }, { "protect", "protect" }, { "quality", "quality" },
                               { "ceiling", "ceiling" }, { "mix", "mix" }, { "tp", "truepeak" }, { "match", "match" } })
             if (kv.count (k)) setParam (a, id, (float) num (k, 0));
+        if (kv.count ("maximise")) setParam (a, "maximise", (float) num ("maximise", 0));
+        if (num ("legacy", 0) > 0.5)   // a session saved by 1.0 (no engine number, no MAXIMISE) with these settings
+        {
+            auto t = a.apvts.copyState();
+            t.removeChild (t.getChildWithProperty ("id", "maximise"), nullptr);
+            juce::MemoryBlock mb; { auto xml = t.createXml(); juce::AudioProcessor::copyXmlToBinary (*xml, mb); }
+            a.setStateInformation (mb.getData(), (int) mb.getSize());
+        }
     });
     const int L = p->getLatencySamples();
     const int learnAt = kv.count ("learn") ? (int) (num ("learn", 0) * rate) : -1;
@@ -1122,6 +1360,9 @@ int main (int argc, char** argv)
     introTests();
     learnTests();
     learnStemTests();
+    cleanCeilingTests();
+    levelTests();
+    migrationTests();
     clickTests();
     stateTests (mix);
     liteTests (drums);

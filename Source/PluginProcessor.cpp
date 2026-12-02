@@ -22,6 +22,8 @@ AutoClipProAudioProcessor::AutoClipProAudioProcessor()
     pMix      = apvts.getRawParameterValue ("mix");
     pTruePeak = apvts.getRawParameterValue ("truepeak");
     pMatch    = apvts.getRawParameterValue ("match");
+    pMaximise = apvts.getRawParameterValue ("maximise");
+    apvts.addParameterListener ("amount", this);
     setLicenceInfo (licence.check());
     licenceWatcher = std::make_unique<hz::LicenceWatcher> (licence, licenceInfo, [this] (const hz::LicenceInfo& i) { setLicenceInfo (i); });
 }
@@ -57,6 +59,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoClipProAudioProcessor::c
                AudioParameterFloatAttributes().withLabel ("%")));
     l.add (std::make_unique<AudioParameterBool> (id ("truepeak"), "True Peak", false));
     l.add (std::make_unique<AudioParameterBool> (id ("match"), "Match Level", false));
+    // 1.1: off (new default) = the output keeps the level it came in at, louder only by what the clipping adds.
+    // On = 1.0's behaviour: the loudest peak is pushed up to the ceiling. Sessions saved by 1.0 load with it on.
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "maximise", 2 }, "Maximise", false));
     return l;
 }
 
@@ -72,6 +77,7 @@ AutoClipProAudioProcessor::Effective AutoClipProAudioProcessor::resolve (bool pr
     e.truePeak  = (pro || ! gate::proTruePeak) ? pTruePeak->load() > 0.5f : false;
     e.amountDb  = juce::jlimit (0.0f, amountMaxDb, pAmount->load());
     e.match     = pMatch->load() > 0.5f;
+    e.maximise  = pMaximise->load() > 0.5f;
     return e;
 }
 
@@ -136,6 +142,8 @@ void AutoClipProAudioProcessor::prepareToPlay (double sampleRate, int)
     bufA.setSize (2, chunk); bufB.setSize (2, chunk); bufD.setSize (2, chunk);
     cArr.assign ((size_t) chunk, 1.0f);
     fadeArr.assign ((size_t) chunk, 1.0f);
+    pArr.assign ((size_t) chunk, ac::softP (0.0f));
+    tArr.assign ((size_t) chunk, 1.0f);
     for (auto& d : dryDelay) d.prepare (maxPathLat);
     cDelay.prepare (maxPathLat);
     limiter.prepare (sr);
@@ -157,7 +165,7 @@ void AutoClipProAudioProcessor::prepareToPlay (double sampleRate, int)
     lEnvRel = (float) std::exp (-1.0 / (0.010 * sr)); lHz = 0.0f;
     cfgFadeStep = (float) (1.0 / (0.03 * sr));
     scopeHop = juce::jmax (1, (int) (0.005 * sr));
-    sAmount.reset (sr, 0.05); sCeilDb.reset (sr, 0.1); sMix.reset (sr, 0.08);
+    sAmount.reset (sr, 0.05); sCeilDb.reset (sr, 0.1); sMix.reset (sr, 0.08); sMax.reset (sr, 0.05);
     reset();
 }
 
@@ -167,7 +175,7 @@ void AutoClipProAudioProcessor::reset()
     const auto e = resolve (proUnlocked.load());
     for (auto& p : paths) p.reset();
     curPath = e.osIndex; nextPath = -1; osFade = 1.0f; warmLeft = 0;
-    cfgCur = cfgPrev = { e.type, e.protect }; cfgFade = 1.0f;
+    cfgCur = cfgPrev = { e.type, e.protect, engine.load() }; cfgFade = 1.0f;
     for (auto& d : dryDelay) d.reset();
     cDelay.prepare (maxPathLat);
     { const float c0 = dbToGain (e.ceilingDb); for (int i = 0; i < maxPathLat; ++i) cDelay.process (c0); limiter.reset (c0); }
@@ -178,6 +186,7 @@ void AutoClipProAudioProcessor::reset()
     sAmount.setCurrentAndTargetValue (e.amountDb);
     sCeilDb.setCurrentAndTargetValue (e.ceilingDb);
     sMix.setCurrentAndTargetValue (e.mix);
+    sMax.setCurrentAndTargetValue (e.maximise ? 1.0f : 0.0f);
     if (refVersion.load() != localRefVersion)
     {
         localRefVersion = refVersion.load();
@@ -185,6 +194,11 @@ void AutoClipProAudioProcessor::reset()
     }
     stagingDb = heard ? juce::jlimit (-24.0f, 24.0f, e.ceilingDb - gainToDb (refLin)) : 0.0f;
     stagingOut.store (stagingDb);
+    {
+        const float t0 = e.maximise ? 1.0f : dbToGain (-juce::jmax (0.0f, stagingDb));
+        trimDelay.prepare (maxPathLat + limiter.latency());
+        for (int i = 0; i < maxPathLat + limiter.latency(); ++i) trimDelay.process (t0);
+    }
     autoHzCur = autoHzTarget;
     for (auto& p : paths) p.setAutoHz (autoHzCur);
     autoHzOut.store (autoHzCur);
@@ -198,13 +212,21 @@ bool AutoClipProAudioProcessor::isBusesLayoutSupported (const BusesLayout& layou
     return layouts.getMainInputChannelSet() == out;
 }
 
-void AutoClipProAudioProcessor::requestLearn() { learnRequest.store (true); }
+void AutoClipProAudioProcessor::requestLearn() { autoLearnPending.store (false); learnRequest.store (true); }
+
+void AutoClipProAudioProcessor::parameterChanged (const juce::String& id, float)
+{
+    if (id == "amount" && applyingLearn.load() == 0) autoLearnPending.store (false);
+}
 
 // LEARN has listened: stage the loudest peak at the ceiling and work out the clean AMOUNT for this material.
-// The clipping error for a drive of D dB over the loudest peak is predicted from the level histogram
-// (hard-clip error energy vs signal energy); LEARN takes the most drive that keeps it under learnCleanDb,
-// capped at learnMaxDb. Dense material (a hat loop, a busy drum bus) gets less, sparse peaks get more.
-// On the real stems in Test/Main.cpp (learnStemTests) this lands at 0.5-3 dB of AMOUNT and a -35 to -43 dB residual.
+// The clipping error for a drive of D dB over the loudest peak is predicted from the level histogram, through
+// the curve that will run (SOFT: the gentle knee at that AMOUNT; the other types: a plain clip of the peaks,
+// their colour under the threshold is what they're for). LEARN takes the most drive that keeps the error
+// learnCleanDb under the signal, capped at learnMaxDb. An 808, a kick or a limited master gets 0-0.5 dB, a
+// vocal or a bass under 1 dB, a drum bus about 1 dB, a dynamic mix 1-2 dB.
+// (1.0 aimed at -40 dB with a hard-clip model and up to 3 dB: with its wide knee that measured -36 to -38 dB.)
+// Any LEARN, also in a session saved by 1.0, moves the session to the gentle engine.
 void AutoClipProAudioProcessor::finishLearn()
 {
     learnLeft = 0;
@@ -214,24 +236,28 @@ void AutoClipProAudioProcessor::finishLearn()
     heardSamples = trustSamples;                  // LEARN heard the track: no quiet-intro cap
     const float peakDb = gainToDb (learnPeak);
     const double sig = learnSumSq / ((double) learnPeak * learnPeak);
+    const bool softModel = gate::effectiveType (juce::jlimit (0, numTypes - 1, (int) pType->load()), proUnlocked.load()) == soft;
     float chosen = 0.0f;
-    for (int step = (int) std::lround (learnMaxDb * 10.0f); step >= 0; --step)
+    for (int step = 0; step <= (int) std::lround (learnMaxDb * 10.0f); ++step)
     {
-        const float d = 0.1f * (float) step;
+        const float d = 0.1f * (float) step, pk = softP (d);
         double err = 0.0;
-        const int b0 = juce::jlimit (0, histBins - 1, (int) std::floor ((peakDb - d - histLoDb) * 10.0f));
+        const int b0 = juce::jlimit (0, histBins - 1, (int) std::floor ((peakDb - d - 7.0f - histLoDb) * 10.0f));
         for (int b = b0; b < histBins; ++b)
         {
             if (learnHist[(size_t) b] == 0) continue;
-            const double lvl = (double) histLoDb + (b + 0.5) * 0.1 - peakDb + d;   // dB vs the clip threshold
-            if (lvl <= 0.0) continue;
-            const double over = std::pow (10.0, lvl / 20.0) - 1.0;
-            err += learnHist[(size_t) b] * over * over;
+            const float u = dbToGain ((float) (histLoDb + (b + 0.5) * 0.1) - peakDb + d);   // vs the clip threshold
+            const float y = softModel ? softGentle (u, pk) : juce::jmin (u, 1.0f);
+            err += learnHist[(size_t) b] * (double) (u - y) * (u - y);
         }
         const double ratio = err / (sig * std::pow (10.0, d / 10.0) + 1.0e-30);
-        if (ratio <= std::pow (10.0, learnCleanDb / 10.0)) { chosen = d; break; }
+        if (ratio > std::pow (10.0, learnCleanDb / 10.0)) break;
+        chosen = d;
     }
     learnedAmountOut.store (chosen);
+    cleanKnown.store (true);
+    learnResultIsAuto.store (learnIsAuto);
+    engine.store (engineGentle);
     learnVersion.fetch_add (1);
     triggerAsyncUpdate();                          // the dial moves on the message thread
 }
@@ -241,11 +267,16 @@ bool AutoClipProAudioProcessor::applyLearnedAmount()
     const int v = learnVersion.load();
     if (v == appliedLearnVersion) return false;
     appliedLearnVersion = v;
+    // The new-instance auto LEARN only moves the dial if nobody has touched AMOUNT since the instance was made.
+    if (learnResultIsAuto.load() && ! autoLearnPending.load()) return false;
+    autoLearnPending.store (false);
     if (auto* prm = apvts.getParameter ("amount"))
     {
+        ++applyingLearn;
         prm->beginChangeGesture();
         prm->setValueNotifyingHost (prm->convertTo0to1 (learnedAmountOut.load()));
         prm->endChangeGesture();
+        --applyingLearn;
     }
     return true;
 }
@@ -261,9 +292,11 @@ void AutoClipProAudioProcessor::applyRestore()
 }
 
 // ── Clipping (oversampled rate) ──────────────────────────────────────────────
-inline float AutoClipProAudioProcessor::clipOne (Path& P, int ch, float x, Config cfg, float c, const float* lows) const
+inline float AutoClipProAudioProcessor::clipOne (Path& P, int ch, float x, Config cfg, float c, float p, const float* lows) const
 {
-    if (cfg.protect == 0) return c * shape (cfg.type, x / c);
+    const bool gentle = cfg.engine >= engineGentle;
+    const float yFull = c * (gentle ? shapeGentle (cfg.type, x / c, p) : shape (cfg.type, x / c));
+    if (cfg.protect == 0) return yFull;
     // LOW PROTECT: only the band above the crossover (LR4 high-pass) is clipped, and only to whatever room
     // the rest of the signal leaves under the ceiling, so the kick and bass waveform go through untouched.
     // Only the change the clipper makes is added back (y = x + clipped high - high): nothing is phase-shifted
@@ -273,13 +306,30 @@ inline float AutoClipProAudioProcessor::clipOne (Path& P, int ch, float x, Confi
     // ceiling the bass can't be what gets clipped, and the high band alone (phase-shifted by the crossover)
     // peaks up to 1 dB higher than the whole signal, so clipping it would cost more than it saves. AUTO
     // therefore blends from plain clipping (lows under -20 dB) to full protection (lows over -12 dB).
-    const float yFull = c * shape (cfg.type, x / c);
-    const float a = protectBlend (P.env[cfg.protect][ch] / c);
+    // 1.1 (gentle engine, SOFT and HARD: the peak clippers): it backs off when the lows reach the ceiling on their
+    // own (no room for the highs), and it only acts where the curve does (HARD: the top 6 % of the wave; SOFT: from
+    // where its knee starts, 91 % of the ceiling at the clean amounts, lower when it's driven hard): the held
+    // low-band peak made it clip the high band between the peaks too, where nothing was over (on an 808 or a
+    // limited master AUTO measured 6-8 dB dirtier than OFF at AMOUNT 0). TAPE and TUBE colour the whole wave, so
+    // for them protection keeps running everywhere, as in 1.0.
+    float a = protectBlend (P.env[cfg.protect][ch] / c);
+    if (gentle && (cfg.type == soft || cfg.type == hard))
+    {
+        const float k0 = cfg.type == soft ? juce::jmin (0.92f, std::pow (0.02f, 1.0f / p)) : 0.92f;   // SOFT bends < -0.003 dB under k0
+        a = protectBlendGentle (P.env[cfg.protect][ch] / c) * smoothstep01 ((std::abs (x) / c - k0) * 16.0f);
+    }
     if (a <= 0.0f) return yFull;
     const float rest = lows[cfg.protect], high = x - rest;
     const float th = juce::jmax (c - P.env[cfg.protect][ch], 0.25f * c);
-    const float y = rest + th * shape (cfg.type, high / th);
-    const float yProt = c * std::copysign (kneeClip (std::abs (y) / c, 0.9f), y);
+    const float y = rest + th * (gentle ? shapeGentle (cfg.type, high / th, p) : shape (cfg.type, high / th));
+    float yProt = c * std::copysign (kneeClip (std::abs (y) / c, 0.9f), y);
+    if (gentle && (cfg.type == soft || cfg.type == hard))
+    {
+        // ...and it never takes more off a sample than plain clipping would (x 1.5): it moves the clipping into the
+        // high band, it doesn't add any. (A real 808 at AMOUNT 0, notes above the crossover: -38 dB without this, -45 with.)
+        const float lim = 1.5f * std::abs (yFull - x);
+        yProt = x + juce::jlimit (-lim, lim, yProt - x);
+    }
     return yFull + (yProt - yFull) * a;
 }
 
@@ -295,7 +345,7 @@ void AutoClipProAudioProcessor::runPath (Path& P, float* const* io, int n, Confi
         for (int j = 0; j < N; ++j)
         {
             const int i = j >> P.exponent;
-            const float c = cArr[(size_t) i], f = fadeArr[(size_t) i], x = d[j];
+            const float c = cArr[(size_t) i], f = fadeArr[(size_t) i], pk = pArr[(size_t) i], x = d[j];
             float lows[numProtectChoices]; lows[0] = 0.0f;
             for (int k = 1; k < numProtectChoices; ++k)
             {
@@ -306,10 +356,10 @@ void AutoClipProAudioProcessor::runPath (Path& P, float* const* io, int n, Confi
                 const float low = P.lp[k][ch][1].process (P.lp[k][ch][0].process (x));
                 P.env[k][ch] = juce::jmax (std::abs (low), P.env[k][ch] * P.envRel);
             }
-            float y = clipOne (P, ch, x, cur, c, lows);
+            float y = clipOne (P, ch, x, cur, c, pk, lows);
             if (f < 1.0f)
             {
-                const float yp = clipOne (P, ch, x, prev, c, lows);
+                const float yp = clipOne (P, ch, x, prev, c, pk, lows);
                 y = yp + (y - yp) * f;
             }
             // Remove DC from what the clipper changed only (TUBE is asymmetric); the clean signal keeps its phase.
@@ -351,16 +401,20 @@ void AutoClipProAudioProcessor::processChunk (float* const* io, int numCh, int n
     // peak still turns it down), then glides to the new value at 12 dB/s at most.
     // LEARN also means "this is my material": once it has listened, the boost cap for a fresh instance is
     // lifted, and LOW PROTECT AUTO listens for the bass again.
-    if (learnRequest.exchange (false))
+    auto startLearn = [this] (bool isAuto)
     {
         learnLeft = learnLen; learnHold = 0; lHz = 0.0f; learnPeak = 0.0f; learnSumSq = 0.0; learnHist.fill (0);
-        listenLeft = 0; bassFinder.reset(); restoredAutoHz = 0.0f;
-    }
+        listenLeft = 0; bassFinder.reset(); restoredAutoHz = 0.0f; learnIsAuto = isAuto;
+    };
+    if (learnRequest.exchange (false)) startLearn (false);
+    // A new instance: LEARN by itself once the first sound has been heard (see the first-sound listen below).
+    if (autoLearnRequest.exchange (false) && learnLeft == 0 && autoLearnPending.load() && engine.load() >= engineGentle) startLearn (true);
 
     // Locked features fall back to their Lite values, so automation or an old session can't bypass the lock.
     const auto e = resolve (proUnlocked.load());
     sAmount.setTargetValue (e.amountDb); sCeilDb.setTargetValue (e.ceilingDb); sMix.setTargetValue (e.mix);
-    const Config want { e.type, e.protect };
+    sMax.setTargetValue (e.maximise ? 1.0f : 0.0f);
+    const Config want { e.type, e.protect, engine.load() };
     if (want != cfgCur) { cfgPrev = cfgCur; cfgCur = want; cfgFade = 0.0f; }
 
     // QUALITY change: warm the new chain up silently, then crossfade 30 ms (no clicks, same latency).
@@ -434,6 +488,7 @@ void AutoClipProAudioProcessor::processChunk (float* const* io, int numCh, int n
             {
                 heard = candidate > heardGate;
                 refLin = heard ? candidate : 1.0f;
+                if (heard && autoLearnPending.load()) autoLearnRequest.store (true);   // new instance: auto LEARN from the next block
             }
         }
         else if (! heard) { if (pk > heardGate) { listenLeft = listenLen; candidate = pk; } }   // first sound: listen 100 ms
@@ -441,7 +496,10 @@ void AutoClipProAudioProcessor::processChunk (float* const* io, int numCh, int n
 
         const float ceilDb = sCeilDb.getNextValue();
         if (heard && heardSamples < trustSamples && pk > heardGate) ++heardSamples;
-        const float cap = heardSamples >= trustSamples ? 24.0f
+        // The quiet-intro cap only matters when the boost reaches the output (MAXIMISE). Without it the boost is
+        // taken off again after the clipper, so there's no cap: the drive is set from the first 100 ms and never
+        // creeps up while the track plays (1.0 raised the cap over 16 s: louder and harder for the first 20 s).
+        const float cap = (! e.maximise || heardSamples >= trustSamples) ? 24.0f
                         : capStartDb + (24.0f - capStartDb) * (float) heardSamples / (float) trustSamples;
         const float target = heard ? juce::jlimit (-24.0f, cap, ceilDb - gainToDb (refLin)) : 0.0f;
         // A louder peak than any heard so far: down at once, on that sample, so it meets the clipper at the
@@ -449,9 +507,17 @@ void AutoClipProAudioProcessor::processChunk (float* const* io, int numCh, int n
         // 20 dB hot). Any other drop (LEARN, the ceiling) glides.
         if (newPeak && target < stagingDb) stagingDb = target;
         else if (target < stagingDb) stagingDb += (target - stagingDb) * stAttack;
-        else                    stagingDb += juce::jmin ((target - stagingDb) * stRelease, stUpMax);
+        // Up: gently (12 dB/s at most) when the boost reaches the output (MAXIMISE); without it the trim after the
+        // clipper takes the boost off again sample for sample, so the drive settles within ~0.2 s and then holds.
+        else if (e.maximise)    stagingDb += juce::jmin ((target - stagingDb) * stRelease, stUpMax);
+        else                    stagingDb += (target - stagingDb) * stRelease;
         bassFinder.push (0.5f * (x0 + x1));
-        const float g = dbToGain (stagingDb + sAmount.getNextValue());
+        const float amtNow = sAmount.getNextValue();
+        const float g = dbToGain (stagingDb + amtNow);
+        pArr[(size_t) i] = softP (amtNow);
+        // Output trim: MAXIMISE off takes the gain staging boost off again after the clipper, so the output peaks
+        // where the input did and is louder only by what the clipping adds. (A cut, for input over the ceiling, stays.)
+        tArr[(size_t) i] = dbToGain (-juce::jmax (0.0f, stagingDb) * (1.0f - sMax.getNextValue()));
         const float p0 = x0 * g, p1 = x1 * g;
         A[0][i] = p0; A[1][i] = p1;
         if (twoPaths) { B[0][i] = p0; B[1][i] = p1; }
@@ -504,6 +570,9 @@ void AutoClipProAudioProcessor::processChunk (float* const* io, int numCh, int n
         const float mix = sMix.getNextValue();
         float m0 = d0 + (w0 - d0) * mix, m1 = d1 + (w1 - d1) * mix;
         limiter.process (m0, m1, c, tp);
+        const float scopeAbs = juce::jmax (std::abs (m0), std::abs (m1));   // vs the ceiling, before the trim
+        const float trim = trimDelay.process (tArr[(size_t) i]);
+        m0 *= trim; m1 *= trim;
 
         const float k0 = kOut[0].process (m0), k1 = kOut[1].process (m1);
         pOut += (0.5 * ((double) k0 * k0 + (double) k1 * k1) - pOut) * pCoef;
@@ -511,7 +580,7 @@ void AutoClipProAudioProcessor::processChunk (float* const* io, int numCh, int n
         matchGain += (mt - matchGain) * matchCoef;
 
         const float preAbs = juce::jmax (std::abs (d0), std::abs (d1));
-        const float outAbs = juce::jmax (std::abs (m0), std::abs (m1));
+        const float outAbs = scopeAbs;
         blkClip = juce::jmax (blkClip, preAbs / c);
         scopePre = juce::jmax (scopePre, preAbs / c);
         scopeOut = juce::jmax (scopeOut, outAbs / c);
@@ -562,7 +631,10 @@ void AutoClipProAudioProcessor::getStateInformation (juce::MemoryBlock& destData
     ref.setProperty ("heard", heardOut.load(), nullptr);
     ref.setProperty ("peakDb", (double) refDbOut.load(), nullptr);
     ref.setProperty ("autoHz", (double) autoHzOut.load(), nullptr);
+    if (cleanKnown.load()) ref.setProperty ("cleanDb", (double) learnedAmountOut.load(), nullptr);
     state.appendChild (ref, nullptr);
+    state.setProperty ("engine", engine.load(), nullptr);
+    state.setProperty ("autoLearn", autoLearnPending.load(), nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
 }
 
@@ -575,8 +647,28 @@ void AutoClipProAudioProcessor::setStateInformation (const void* data, int sizeI
     const bool h = ref.isValid() && (bool) ref.getProperty ("heard", false);
     const float pk = ref.isValid() ? (float) (double) ref.getProperty ("peakDb", -120.0) : -120.0f;
     const float ahz = ref.isValid() ? (float) (double) ref.getProperty ("autoHz", 0.0) : 0.0f;
+    if (ref.isValid() && ref.hasProperty ("cleanDb"))
+    {
+        learnedAmountOut.store (juce::jlimit (0.0f, amountMaxDb, (float) (double) ref.getProperty ("cleanDb")));
+        cleanKnown.store (true);
+    }
     tree.removeChild (ref, nullptr);
+    // Sessions from AutoClip 1.0 have no engine number: they keep the 1.0 sound (engine 1) and 1.0's output level
+    // (MAXIMISE on), with the AMOUNT they saved. A LEARN in such a session moves it to the gentle engine.
+    const bool legacy = ! tree.hasProperty ("engine");
+    const int eng = legacy ? engineLegacy : juce::jlimit (engineLegacy, engineGentle, (int) tree.getProperty ("engine"));
+    const bool pending = ! legacy && (bool) tree.getProperty ("autoLearn", false);
+    if (legacy && ! tree.getChildWithProperty ("id", "maximise").isValid())
+    {
+        juce::ValueTree mx ("PARAM");
+        mx.setProperty ("id", "maximise", nullptr);
+        mx.setProperty ("value", 1.0f, nullptr);
+        tree.appendChild (mx, nullptr);
+    }
+    tree.removeProperty ("engine", nullptr); tree.removeProperty ("autoLearn", nullptr);
     apvts.replaceState (tree);
+    engine.store (eng);
+    autoLearnPending.store (pending);
 
     // A saved session keeps its learned peak: same gain staging, no re-learn.
     refRestoreHeard.store (h && pk > -100.0f);

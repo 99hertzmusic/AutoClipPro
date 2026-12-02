@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
 
-project(AutoClipPro VERSION 1.0.0)
+project(AutoClipPro VERSION 1.1.0)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(AUTOCLIPPRO_COPY_PLUGIN_AFTER_BUILD "Copy built plugins into local plug-in folders" ON)
@@ -66,7 +66,7 @@ if(AUTOCLIPPRO_BUILD_TEST)
     juce_add_console_app(AutoClipProTest PRODUCT_NAME "AutoClipProTest")
     target_sources(AutoClipProTest PRIVATE Test/Main.cpp ${AUTOCLIPPRO_SOURCES})
     target_compile_definitions(AutoClipProTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
-        AUTOCLIPPRO_TEST=1 JucePlugin_VersionString="1.0.0" JUCE_MODAL_LOOPS_PERMITTED=1)
+        AUTOCLIPPRO_TEST=1 JucePlugin_VersionString="1.1.0" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_compile_features(AutoClipProTest PRIVATE cxx_std_17)
     target_link_libraries(AutoClipProTest PRIVATE AutoClipProData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography juce::juce_recommended_config_flags)
 endif()

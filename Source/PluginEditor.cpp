@@ -184,12 +184,28 @@ public:
             g.drawLine (c.x + sx * R * 0.86f, c.y + sy * R * 0.86f, c.x + sx * R * 0.99f, c.y + sy * R * 0.99f, steps > 1 ? 1.6f : 1.3f);
         }
         {
-            juce::Path arc;
-            arc.addCentredArc (c.x, c.y, R * 0.79f, R * 0.79f, 0, startAngle, angle, true);
-            g.setColour (Pal::accent.withAlpha (0.25f));
-            g.strokePath (arc, juce::PathStrokeType (4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            g.setColour (Pal::accent);
-            g.strokePath (arc, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            // AMOUNT: the clean range LEARN found is drawn in the normal colour, anything past it in the warning colour,
+            // with a notch where clean ends (1.1: going past the clean range has to be obvious).
+            const bool hasClean = props.contains ("cleanPos");
+            const float cleanAngle = hasClean ? startAngle + juce::jlimit (0.0f, 1.0f, (float) props["cleanPos"]) * (endAngle - startAngle) : endAngle;
+            auto stroke = [&] (float a0, float a1, juce::Colour col)
+            {
+                if (a1 <= a0 + 1.0e-4f) return;
+                juce::Path arc;
+                arc.addCentredArc (c.x, c.y, R * 0.79f, R * 0.79f, 0, a0, a1, true);
+                g.setColour (col.withAlpha (0.25f));
+                g.strokePath (arc, juce::PathStrokeType (4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.setColour (col);
+                g.strokePath (arc, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            };
+            stroke (startAngle, juce::jmin (angle, cleanAngle), Pal::accent);
+            stroke (cleanAngle, angle, Pal::warn);
+            if (hasClean)
+            {
+                const float nx = std::sin (cleanAngle), ny = -std::cos (cleanAngle);
+                g.setColour (Pal::level);
+                g.drawLine (c.x + nx * R * 0.72f, c.y + ny * R * 0.72f, c.x + nx * R * 1.04f, c.y + ny * R * 1.04f, 2.2f);
+            }
         }
         const auto& body = knobBody (D);
         g.drawImage (body, juce::Rectangle<float> (c.x - R, c.y - R, (float) D, (float) body.getHeight() / 2.0f));
@@ -680,7 +696,7 @@ static juce::String fmtDb (float db, bool sign)
 AutoClipProAudioProcessorEditor::AutoClipProAudioProcessorEditor (AutoClipProAudioProcessor& p)
     : AudioProcessorEditor (&p), fontsInUse ((Fonts::current() = &fontHolder.get(), true)), proc (p),
       typeKeys (P (p, "type"), { "SOFT", "HARD", "TAPE", "TUBE" }),
-      matchKey (P (p, "match"), "MATCH"), tpKey (P (p, "truepeak"), "TRUE PEAK"),
+      matchKey (P (p, "match"), "MATCH"), tpKey (P (p, "truepeak"), "TRUE PEAK"), maxKey (P (p, "maximise"), "MAXIMISE"),
       scopeView (p), proPanel (p)
 {
     laf.reset (new HardwareLookAndFeel());
@@ -702,15 +718,17 @@ AutoClipProAudioProcessorEditor::AutoClipProAudioProcessorEditor (AutoClipProAud
         return false;
     };
 
-    learnButton.setTooltip ("Listen to 6 seconds of the track, then set the level and a clean AMOUNT for it");
+    learnButton.setTooltip ("Listen to 6 seconds of the track, then set the level and a clean AMOUNT for it (a new AutoClip does this by itself the first time it hears sound)");
     learnButton.onClick = [this] { proc.requestLearn(); };
     addAndMakeVisible (learnButton);
 
     matchKey.setTooltip ("Turn the output down to the same loudness as the input, so you hear the clipping, not the volume");
     tpKey.setTooltip ("Also catch the peaks between samples (for streaming and MP3)");
     tpKey.onLockedClick = [this] { openPro ("TRUE PEAK IS AN UPGRADE FEATURE"); };
+    maxKey.setTooltip ("Off: the output keeps the level it came in at, louder only by what the clipping adds. On: push the peaks up to the ceiling (AutoClip 1.0)");
     addAndMakeVisible (matchKey);
     addAndMakeVisible (tpKey);
+    addAndMakeVisible (maxKey);
 
     licenceButton.getProperties().set ("pill", true);
     licenceButton.onClick = [this] { openPro ({}); };
@@ -783,8 +801,9 @@ void AutoClipProAudioProcessorEditor::resized()
     int i = 0;
     for (auto id : { "ceiling", "protect", "quality", "mix" })
         knob (id)->slider.setBounds (secPro.getX() + cell * i++ + (cell - D) / 2, cy - D / 2, D, D);
-    matchKey.setBounds (secOut.getX() + 24, top + 38, secOut.getWidth() - 24, 50);
-    tpKey.setBounds (secOut.getX() + 24, top + 110, secOut.getWidth() - 24, 50);
+    maxKey.setBounds   (secOut.getX() + 24, top + 28, secOut.getWidth() - 24, 38);
+    matchKey.setBounds (secOut.getX() + 24, top + 84, secOut.getWidth() - 24, 38);
+    tpKey.setBounds    (secOut.getX() + 24, top + 140, secOut.getWidth() - 24, 38);
 
     proPanel.setBounds (getLocalBounds());
     renderBackground();
@@ -840,8 +859,9 @@ void AutoClipProAudioProcessorEditor::renderBackground()
         for (int i = 0; i < 4; ++i)
             g.drawText (typeNotes[i], kb.getX() + i * (kw + 10), kb.getBottom() + 3, kw, 14, juce::Justification::centred);
     }
-    g.drawText ("SAME-LEVEL A/B", matchKey.getX(), matchKey.getBottom() + 3, matchKey.getWidth(), 14, juce::Justification::centred);
-    g.drawText ("INTER-SAMPLE SAFE", tpKey.getX(), tpKey.getBottom() + 3, tpKey.getWidth(), 14, juce::Justification::centred);
+    g.drawText ("PEAKS UP TO CEILING", maxKey.getX(), maxKey.getBottom() + 2, maxKey.getWidth(), 14, juce::Justification::centred);
+    g.drawText ("SAME-LEVEL A/B", matchKey.getX(), matchKey.getBottom() + 2, matchKey.getWidth(), 14, juce::Justification::centred);
+    g.drawText ("INTER-SAMPLE SAFE", tpKey.getX(), tpKey.getBottom() + 2, tpKey.getWidth(), 14, juce::Justification::centred);
 
     // Step legends around the stepped dials
     for (auto* k : knobs)
@@ -925,6 +945,7 @@ void AutoClipProAudioProcessorEditor::timerCallback()
     }
     typeKeys.showValue (e.type);
     matchKey.showValue (e.match);
+    maxKey.showValue (e.maximise);
     tpKey.showValue (e.truePeak);
     const bool heard = proc.hasHeardSignal();
     learnButton.getProperties().set ("lit", ! heard || proc.isListening());
@@ -943,6 +964,15 @@ void AutoClipProAudioProcessorEditor::timerCallback()
     setShown ("mix", e.mix);
 
     knob ("amount")->value  = fmtDb (e.amountDb, true);
+    {
+        // The clean range LEARN found for this material (notch on the dial; past it the arc and the value turn orange).
+        auto* k = knob ("amount");
+        const bool hasClean = proc.hasCleanAmount();
+        const float clean = proc.getLearnedAmountDb();
+        if (hasClean) k->slider.getProperties().set ("cleanPos", clean / ac::amountMaxDb);
+        else          k->slider.getProperties().remove ("cleanPos");
+        k->pastClean = hasClean && e.amountDb > clean + 0.25f;
+    }
     knob ("ceiling")->value = fmtDb (e.ceilingDb, false);
     knob ("protect")->value = e.protect == 0 ? juce::String ("OFF")
                             : e.protect == ac::protectAuto ? "AUTO " + juce::String (juce::roundToInt (proc.getAutoProtectHz())) + " HZ"
@@ -1092,8 +1122,8 @@ void AutoClipProAudioProcessorEditor::paint (juce::Graphics& g)
         g.setColour (Pal::silk.withAlpha (k->slider.locked ? 0.6f : 1.0f));
         g.drawText (k->label, cell, juce::Justification::centred);
         g.setFont (Fonts::led (13.0f, 0.04f));
-        g.setColour (Pal::accent.withAlpha (k->slider.locked ? 0.7f : 1.0f));
-        g.drawText (k->value, cell.translated (0, 17.0f), juce::Justification::centred);
+        g.setColour ((k->pastClean ? Pal::warn : Pal::accent).withAlpha (k->slider.locked ? 0.7f : 1.0f));
+        g.drawText (k->value + (k->pastClean ? juce::String (" !") : juce::String()), cell.translated (0, 17.0f), juce::Justification::centred);
     }
     // Licensed: the licence email in small print beside the LICENSED pill.
     if (proc.licenceInfo.kind == hz::LicenceInfo::pro && proc.licenceInfo.email.isNotEmpty())

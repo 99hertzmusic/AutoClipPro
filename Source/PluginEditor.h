@@ -113,6 +113,7 @@ private:
         juce::String label, paramId;
         juce::StringArray stepLabels;   // empty = continuous dial
         juce::String value;             // text under the dial
+        bool pastClean = false;         // AMOUNT turned past the clean amount LEARN found: value shown in the warning colour
     };
     Knob& addKnob (const juce::String& id, const juce::String& label, juce::StringArray steps = {});
     Knob* knob (const juce::String& id);
@@ -125,7 +126,7 @@ private:
     std::unique_ptr<HardwareLookAndFeel> laf;
 
     SegmentControl typeKeys;
-    ToggleKey matchKey, tpKey;
+    ToggleKey matchKey, tpKey, maxKey;
     juce::TextButton learnButton { "LEARN" };
     ClipScope scopeView;
     juce::TextButton licenceButton;

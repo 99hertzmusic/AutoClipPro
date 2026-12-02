@@ -22,12 +22,19 @@ inline constexpr int numOsSteps = 4, numProtectSteps = 5;
 inline constexpr int   protectAuto = numProtectSteps, numProtectChoices = numProtectSteps + 1;
 inline constexpr float autoMinHz = 60.0f, autoMaxHz = 150.0f, autoDefaultHz = 120.0f, autoRatio = 2.0f;
 
-inline constexpr float amountMaxDb = 12.0f, amountDefaultDb = 1.5f;
+// AMOUNT starts at 0 in 1.1: a new instance listens to the first 6 s of sound and puts the clean AMOUNT for
+// that material on the dial itself (auto LEARN). 1.0 started at 1.5 dB on everything: an 808, a kick or a
+// limited master is audibly distorted at 1.5 dB. (Old sessions keep the AMOUNT they saved.)
+inline constexpr float amountMaxDb = 12.0f, amountDefaultDb = 0.0f;
+// The engine a session was made with. 1 = AutoClip 1.0 (soft knee p 10, LOW PROTECT always on with lows near the
+// top, LEARN up to 3 dB, output peaks pushed up to the ceiling). 2 = 1.1, gentle (see ClipEngine.h and the
+// processor). Sessions saved by 1.0 load as engine 1 and sound the same; new instances and any LEARN use 2.
+inline constexpr int engineLegacy = 1, engineGentle = 2;
 inline constexpr float ceilingMinDb = -12.0f;
 
 // ── THE LITE / PRO SPLIT ──────────────────────────────────────────────────────
 // true = needs Pro (licence key or 7-day trial). false = free in Lite.
-// Always free: AMOUNT, auto gain staging + LEARN, MATCH (level-matched A/B), the clip display and meters.
+// Always free: AMOUNT, auto gain staging + LEARN, MAXIMISE, MATCH (level-matched A/B), the clip display and meters.
 namespace gate
 {
     inline constexpr bool proType[numTypes] = {

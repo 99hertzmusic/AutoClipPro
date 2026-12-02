@@ -15,11 +15,12 @@
 //  SOFT clip at a fixed -0.3 dB ceiling with 4x oversampling, MATCH (hear it at the same level), the clip display.
 //  Pro (key or 7-day trial): HARD / TAPE / TUBE, CEILING, LOW PROTECT, QUALITY (oversampling), MIX, TRUE PEAK.
 //  The split itself lives in Features.h (ac::gate).
-class AutoClipProAudioProcessor : public juce::AudioProcessor, private juce::AsyncUpdater
+class AutoClipProAudioProcessor : public juce::AudioProcessor, private juce::AsyncUpdater,
+                                  private juce::AudioProcessorValueTreeState::Listener
 {
 public:
     AutoClipProAudioProcessor();
-    ~AutoClipProAudioProcessor() override { cancelPendingUpdate(); }
+    ~AutoClipProAudioProcessor() override { apvts.removeParameterListener ("amount", this); cancelPendingUpdate(); }
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
@@ -67,6 +68,7 @@ public:
         bool  truePeak = false;
         float amountDb = ac::amountDefaultDb;
         bool  match = false;
+        bool  maximise = false;   // peaks up to the ceiling (1.0's only behaviour); off = the output keeps the input's level
     };
     Effective resolve (bool pro) const;
 
@@ -78,11 +80,18 @@ public:
     bool  isListening() const    { return listeningOut.load(); }
     float getLearnProgress() const { return learnProgOut.load(); }    // 0..1 while LEARN listens
     float getLearnedAmountDb() const { return learnedAmountOut.load(); }
+    bool  hasCleanAmount() const { return cleanKnown.load(); }    // a LEARN (or the auto LEARN) has found the clean AMOUNT for this material
     int   getLearnCount() const { return learnVersion.load(); }       // LEARNs finished so far
     bool  applyLearnedAmount();                  // message thread: puts the AMOUNT LEARN found on the dial (once per LEARN)
     static constexpr double learnSecs = 6.0;     // signal LEARN listens to (silence doesn't count)
-    static constexpr float  learnMaxDb = 3.0f;   // LEARN never asks for more clipping than this on the loudest peak
-    static constexpr float  learnCleanDb = -40.0f;   // ...and keeps the clipping error this far under the signal
+    // 1.1 (gentle engine): LEARN never asks for more than learnMaxDb of clipping on the loudest peak, and keeps
+    // the predicted clipping error learnCleanDb under the signal (1.0: 3 dB / -40 dB, still used by engine-1 sessions
+    // until their first LEARN).
+    static constexpr float  learnMaxDb = 2.0f, learnCleanDb = -45.0f;
+    static constexpr float  learnMaxLegacyDb = 3.0f, learnCleanLegacyDb = -40.0f;
+    // ── Engine version (Features.h) and the new-instance auto LEARN ─────────
+    int  getEngine() const { return engine.load(); }
+    bool isAutoLearnPending() const { return autoLearnPending.load(); }
     float getInputPeakDb() const { return refDbOut.load(); }
     float getAutoProtectHz() const { return autoHzOut.load(); }   // LOW PROTECT AUTO: the crossover running now
     float getStagingDb() const   { return stagingOut.load(); }    // gain staging applied now (before AMOUNT)
@@ -92,8 +101,9 @@ public:
     // How much the clipper changes the signal (error energy vs signal, dB, ~0.5 s): what you'd hear as distortion.
     std::atomic<float> clipDistDb { -120.0f };
     std::atomic<float> clipHoldDb { 0.0f };      // highest CLIP since the editor last read it (exchange it to 0)
-    // Meter colours: clean under -30 dB (no dirtier than Pro-L 2 at +2.5 dB on a drum loop), audible to -20 dB, then hot.
-    static constexpr float distCleanDb = -30.0f, distHeavyDb = -20.0f;
+    // Meter colours: clean under -35 dB, AUDIBLE to -25 dB, then HOT. (1.0: -30 / -20, which read "clean" on an 808
+    // or a kick clipped 1.5 dB: 1.1 is stricter, so going past the clean range shows straight away.)
+    static constexpr float distCleanDb = -35.0f, distHeavyDb = -25.0f;
     std::atomic<float> louderDb { 0.0f };        // output vs input loudness (before MATCH), K-weighted, ~3 s
     std::atomic<float> matchDb { 0.0f };         // gain MATCH is applying
     std::atomic<float> ceilingNow { 0.0f };      // linear ceiling actually running
@@ -113,6 +123,7 @@ private:
     void applyRestore();
     void finishLearn();
     void handleAsyncUpdate() override { applyLearnedAmount(); }
+    void parameterChanged (const juce::String& id, float) override;   // AMOUNT touched by hand: no auto LEARN on the dial
 
     // One oversampling chain (OFF / 2x / 4x / 8x). All four are built in prepareToPlay; one runs
     // (two while QUALITY crossfades). Latency is padded to the slowest chain so it never changes.
@@ -132,13 +143,23 @@ private:
         void prepare (double sr, int exp, int chunk);
         void reset();
     };
-    struct Config { int type = 0, protect = 0; bool operator!= (const Config& o) const { return type != o.type || protect != o.protect; } };
+    struct Config { int type = 0, protect = 0, engine = ac::engineGentle;
+                    bool operator!= (const Config& o) const { return type != o.type || protect != o.protect || engine != o.engine; } };
     void runPath (Path& P, float* const* io, int n, Config cur, Config prev);
-    inline float clipOne (Path& P, int ch, float x, Config cfg, float c, const float* lows) const;
+    inline float clipOne (Path& P, int ch, float x, Config cfg, float c, float p, const float* lows) const;
 
     std::atomic<float>* pAmount = nullptr; std::atomic<float>* pType = nullptr; std::atomic<float>* pCeiling = nullptr;
     std::atomic<float>* pProtect = nullptr; std::atomic<float>* pQuality = nullptr; std::atomic<float>* pMix = nullptr;
-    std::atomic<float>* pTruePeak = nullptr; std::atomic<float>* pMatch = nullptr;
+    std::atomic<float>* pTruePeak = nullptr; std::atomic<float>* pMatch = nullptr; std::atomic<float>* pMaximise = nullptr;
+
+    // Engine (Features.h): 2 for new instances and after any LEARN, 1 for sessions saved by AutoClip 1.0.
+    std::atomic<int> engine { ac::engineGentle };
+    // A new instance runs LEARN by itself on the first sound and puts the clean AMOUNT on the dial, unless AMOUNT
+    // has been touched (by hand, automation or a loaded session) by then.
+    std::atomic<bool> autoLearnPending { true }, autoLearnRequest { false };
+    bool learnIsAuto = false; std::atomic<bool> learnResultIsAuto { false };
+    std::atomic<int> applyingLearn { 0 };
+    std::atomic<bool> cleanKnown { false };
 
     double sr = 44100.0;
     static constexpr int chunk = 512;
@@ -152,7 +173,8 @@ private:
 
     // Per-chunk scratch (allocated in prepareToPlay only)
     juce::AudioBuffer<float> bufA, bufB, bufD;   // chain A, chain B (QUALITY crossfade), delayed dry
-    std::vector<float> cArr, fadeArr;
+    std::vector<float> cArr, fadeArr, pArr, tArr;   // ceiling, config fade, SOFT knee, output trim (per base-rate sample)
+    ac::Delay trimDelay;                            // output trim lined up with the clipper + limiter latency
 
     // Gain staging. Until enough has been heard, the boost is capped (a quiet intro isn't the loudest part
     // of the track) and it only ever rises gently: no jump when the plugin first hears sound.
@@ -186,7 +208,7 @@ private:
     std::atomic<float> autoHzOut { ac::autoDefaultHz };
     std::atomic<float> autoRestoreHz { 0.0f };
     std::atomic<bool> finderResetRequest { false };
-    juce::SmoothedValue<float> sAmount, sCeilDb, sMix;
+    juce::SmoothedValue<float> sAmount, sCeilDb, sMix, sMax;
     ac::Delay dryDelay[2], cDelay;
     ac::Limiter limiter;
 
